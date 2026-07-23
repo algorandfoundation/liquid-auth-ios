@@ -23,10 +23,20 @@ class PeerApi {
     private let peerConnectionFactory: RTCPeerConnectionFactory
     var peerConnection: RTCPeerConnection?
     private var peerConnectionDelegate: PeerConnectionDelegate?
+    /// The primary (first-created) local data channel — kept for the
+    /// convenience `send(_:)` that targets the primary channel.
     private var dataChannel: RTCDataChannel?
+    /// All locally-created data channels, keyed by label, so callers can route
+    /// a message to a specific named channel (e.g. `ac2-v1` / `ac2-stream`).
+    private var namedDataChannels: [String: RTCDataChannel] = [:]
     private let onDataChannel: (RTCDataChannel) -> Void
     private var dataChannelDelegates: [RTCDataChannel: DataChannelDelegate] = [:]
     private weak var signalService: SignalService?
+    /// Invoked when the peer connection's ICE connection state changes
+    /// (e.g. `CONNECTED`, `DISCONNECTED`, `FAILED`). Lets consumers monitor
+    /// connectivity without a direct handle on the `RTCPeerConnection`, mirroring
+    /// `PeerApi.onConnectionStateChange` in the Android SDK.
+    var onConnectionStateChange: ((String) -> Void)?
 
     init(
         iceServers: [RTCIceServer],
@@ -53,6 +63,9 @@ class PeerApi {
             onDataChannel: onDataChannel,
             onConnectionStateChange: { state in
                 Logger.debug("PeerAPI: Peer connection state changed: \(state.rawValue)")
+            },
+            onIceConnectionStateChange: { [weak self] state in
+                self?.onConnectionStateChange?(state.stateDescription)
             }
         )
 
@@ -183,28 +196,34 @@ class PeerApi {
     // Create a Data Channel
     func createDataChannel(
         label: String,
+        config: DataChannelConfig = DataChannelConfig(),
         onMessage: @escaping (String) -> Void,
         onStateChange: @escaping (String?) -> Void
     ) -> RTCDataChannel? {
-        let config = RTCDataChannelConfiguration()
         Logger.debug("PeerAPI: Creating data channel with label: \(label)")
-        dataChannel = peerConnection?.dataChannel(forLabel: label, configuration: config)
+        let channel = peerConnection?.dataChannel(forLabel: label, configuration: config.toRTCConfiguration())
 
-        if let dataChannel {
+        if let channel {
             let delegate = DataChannelDelegate(
                 signalService: signalService,
                 onMessage: onMessage,
                 onStateChange: onStateChange
             )
-            dataChannel.delegate = delegate
-            dataChannelDelegates[dataChannel] = delegate
-            Logger.debug("PeerApi: DataChannelDelegate assigned to data channel: \(dataChannel.label)")
+            channel.delegate = delegate
+            dataChannelDelegates[channel] = delegate
+            namedDataChannels[label] = channel
+            // The first channel created becomes the primary channel targeted by
+            // the convenience `send(_:)`.
+            if dataChannel == nil {
+                dataChannel = channel
+            }
+            Logger.debug("PeerApi: DataChannelDelegate assigned to data channel: \(channel.label)")
         }
 
-        return dataChannel
+        return channel
     }
 
-    // Send a message through the Data Channel
+    // Send a message through the primary Data Channel
     func send(_ message: String) {
         guard let dataChannel else {
             Logger.error("PeerAPI: peerApi: Data channel is not available.")
@@ -215,10 +234,25 @@ class PeerApi {
         dataChannel.sendData(buffer)
     }
 
+    // Send a message through a specific named Data Channel
+    func send(_ message: String, to label: String) {
+        guard let channel = namedDataChannels[label] else {
+            Logger.error("PeerAPI: peerApi: Data channel '\(label)' is not available.")
+            return
+        }
+
+        let buffer = RTCDataBuffer(data: message.data(using: .utf8)!, isBinary: false)
+        channel.sendData(buffer)
+    }
+
     // Close the Peer Connection
     func close() {
+        for channel in namedDataChannels.values {
+            channel.close()
+        }
         dataChannel?.close()
         peerConnection?.close()
+        namedDataChannels.removeAll()
         dataChannel = nil
         peerConnection = nil
     }
@@ -231,16 +265,19 @@ class PeerConnectionDelegate: NSObject, RTCPeerConnectionDelegate {
     private let onIceCandidate: (RTCIceCandidate) -> Void
     private let onDataChannel: (RTCDataChannel) -> Void
     private let onConnectionStateChange: (RTCPeerConnectionState) -> Void
+    private let onIceConnectionStateChange: ((RTCIceConnectionState) -> Void)?
 
     init(
         onIceCandidate: @escaping (RTCIceCandidate) -> Void,
         onDataChannel: @escaping (RTCDataChannel) -> Void,
-        onConnectionStateChange: @escaping (RTCPeerConnectionState) -> Void
+        onConnectionStateChange: @escaping (RTCPeerConnectionState) -> Void,
+        onIceConnectionStateChange: ((RTCIceConnectionState) -> Void)? = nil
     ) {
         Logger.debug("PeerAPI: PeerConnectionDelegate initialized")
         self.onIceCandidate = onIceCandidate
         self.onDataChannel = onDataChannel
         self.onConnectionStateChange = onConnectionStateChange
+        self.onIceConnectionStateChange = onIceConnectionStateChange
     }
 
     func peerConnection(_: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
@@ -262,6 +299,7 @@ class PeerConnectionDelegate: NSObject, RTCPeerConnectionDelegate {
 
     func peerConnection(_: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
         Logger.debug("PeerAPI: ICE connection state changed: \(newState)")
+        onIceConnectionStateChange?(newState)
     }
 
     func peerConnection(_: RTCPeerConnection, didChange newState: RTCIceGatheringState) {
@@ -284,5 +322,26 @@ class PeerConnectionDelegate: NSObject, RTCPeerConnectionDelegate {
     func peerConnection(_: RTCPeerConnection, didChange newState: RTCPeerConnectionState) {
         Logger.debug("PeerAPI: Peer connection state changed: \(newState.rawValue)")
         onConnectionStateChange(newState)
+    }
+}
+
+// MARK: - RTCIceConnectionState description
+
+extension RTCIceConnectionState {
+    /// Uppercase state name matching the Android SDK's
+    /// `IceConnectionState.toString()` (`NEW`/`CHECKING`/`CONNECTED`/...), so
+    /// the `onConnectionStateChange` payload is identical across platforms.
+    var stateDescription: String {
+        switch self {
+        case .new: return "NEW"
+        case .checking: return "CHECKING"
+        case .connected: return "CONNECTED"
+        case .completed: return "COMPLETED"
+        case .failed: return "FAILED"
+        case .disconnected: return "DISCONNECTED"
+        case .closed: return "CLOSED"
+        case .count: return "COUNT"
+        @unknown default: return "UNKNOWN"
+        }
     }
 }

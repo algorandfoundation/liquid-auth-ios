@@ -413,27 +413,40 @@ func startSignaling(
 
     signalService.connectToPeer(
         requestId: requestId,
-        type: "answer",
+        type: .answer,
         origin: origin,
         iceServers: iceServers,
-        onMessage: { message in
-            print("💬 Received message: \(message)")
+        // Optional: open multiple named data channels (defaults to a single
+        // `liquid` channel). Mirrors `options.dataChannels` in the JS client
+        // and `react-native-liquid-auth`.
+        dataChannels: [
+            "ac2-v1": DataChannelConfig(ordered: true),
+            "ac2-stream": DataChannelConfig(ordered: true),
+            "ac2-heartbeat": DataChannelConfig(ordered: true),
+        ],
+        onMessage: { channel, message in
+            print("💬 Received message on \(channel): \(message)")
 
             Task {
                 // Handle incoming messages from the dApp (e.g., transaction requests)
                 // Integrate with your wallet's message handling and signing logic
                 let response = /* your message handling logic here */
-                
+
                 if let response = response {
-                    signalService.sendMessage(response)
+                    // Reply over the same named channel the request arrived on.
+                    signalService.sendMessage(response, to: channel)
                 }
             }
         },
-        onStateChange: { state in
+        onStateChange: { channel, state in
             if state == "open" {
-                print("✅ Data channel is OPEN")
-                signalService.sendMessage("ping")
+                print("✅ Data channel \(channel) is OPEN")
             }
+        },
+        onLinkError: { error in
+            // Fast-fail on a refused link (e.g. `.roomFull`) instead of waiting
+            // out a negotiation timeout.
+            print("⛔️ Link refused: \(error.reason?.rawValue ?? "unknown")")
         }
     )
 }

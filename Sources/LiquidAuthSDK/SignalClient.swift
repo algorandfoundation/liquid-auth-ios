@@ -29,7 +29,16 @@ public class SignalClient {
     private var candidatesBuffer: [RTCIceCandidate] = []
     private var eventQueue: [(String, QueuedEventData)] = []
     private var dataChannelDelegates: [RTCDataChannel: DataChannelDelegate] = [:]
+    private var onLinkError: ((LinkError) -> Void)?
     var onSocketConnected: (() -> Void)?
+    /// Server-broadcast `presence` updates for the current `requestId` room
+    /// (`{ requestId, deviceCount, online }`). Set before ``connectToPeer`` so
+    /// the socket listener is registered when the socket is created. Mirrors
+    /// `SignalClient.onPresence` in the Android SDK.
+    var onPresence: (([String: Any]) -> Void)?
+    /// Forwarded to ``PeerApi/onConnectionStateChange`` when the peer is created,
+    /// so callers can observe ICE connection state without a native handle.
+    var onConnectionStateChange: ((String) -> Void)?
 
     init(url: String, service: SignalService) {
         self.service = service
@@ -45,17 +54,22 @@ public class SignalClient {
     // swiftlint:disable:next function_body_length
     public func connectToPeer(
         requestId: String,
-        type: String,
+        type: LiquidAuthPeerType,
         iceServers: [RTCIceServer],
+        dataChannels: [String: DataChannelConfig] = DataChannelConfig.defaultChannels,
         onDataChannelOpen: @escaping (RTCDataChannel) -> Void,
-        onMessage: @escaping (String) -> Void,
-        onStateChange: @escaping (String?) -> Void
+        onMessage: @escaping (String, String) -> Void,
+        onStateChange: @escaping (String, String?) -> Void,
+        onLinkError: ((LinkError) -> Void)? = nil
     ) -> RTCDataChannel? {
         // Clean up any existing peer connection
         peerClient?.close()
         peerClient = nil
 
-        Logger.debug("SignalClient: Attempting to connect to peer with requestId: \(requestId), type: \(type)")
+        self.onLinkError = onLinkError
+        installLinkErrorListeners(requestId: requestId)
+
+        Logger.debug("SignalClient: Attempting to connect to peer with requestId: \(requestId), type: \(type.rawValue)")
 
         peerClient = PeerApi(
             iceServers: iceServers,
@@ -64,20 +78,22 @@ public class SignalClient {
             onDataChannel: { [weak self] dataChannel in
                 Logger.debug("SignalClient: onDataChannel called with: \(dataChannel.label)")
                 Logger.debug("Received data channel from remote peer: \(dataChannel.label)")
+                let label = dataChannel.label
                 let delegate = DataChannelDelegate(
                     signalService: self?.service,
                     onMessage: { message in
-                        Logger.info("💬 SignalClient: Received message: \(message)")
-                        onMessage(message)
+                        Logger.info("💬 SignalClient: Received message on \(label): \(message)")
+                        onMessage(label, message)
                     },
                     onStateChange: { state in
-                        Logger.debug("SignalClient: Data channel state changed: \(state ?? "unknown")")
+                        Logger.debug("SignalClient: Data channel \(label) state changed: \(state ?? "unknown")")
+                        onStateChange(label, state)
                         if state == "open" {
-                            Logger.info("✅ SignalClient: Open and ready: \(dataChannel.label)")
+                            Logger.info("✅ SignalClient: Open and ready: \(label)")
                             Logger
                                 .debug(
                                     "SignalService: Setting dataChannel to " +
-                                        "\(ObjectIdentifier(dataChannel)) label: \(dataChannel.label)"
+                                        "\(ObjectIdentifier(dataChannel)) label: \(label)"
                                 )
                             onDataChannelOpen(dataChannel)
                         }
@@ -95,14 +111,14 @@ public class SignalClient {
                 )
                 dataChannel.delegate = delegate
                 self?.dataChannelDelegates[dataChannel] = delegate
-                Logger.debug("SignalClient: DataChannelDelegate assigned to remote data channel: \(dataChannel.label)")
+                Logger.debug("SignalClient: DataChannelDelegate assigned to remote data channel: \(label)")
 
                 if dataChannel.readyState == .open {
-                    Logger.info("✅ SignalClient: Open and ready (immediate): \(dataChannel.label)")
+                    Logger.info("✅ SignalClient: Open and ready (immediate): \(label)")
                     Logger
                         .debug(
                             "SignalService: Setting dataChannel to " +
-                                "\(ObjectIdentifier(dataChannel)) label: \(dataChannel.label)"
+                                "\(ObjectIdentifier(dataChannel)) label: \(label)"
                         )
                     onDataChannelOpen(dataChannel)
                 }
@@ -110,7 +126,7 @@ public class SignalClient {
             onIceCandidate: { [weak self] candidate in
                 guard let self else { return }
                 Logger.debug("Generated ICE candidate: \(candidate)")
-                let candidateEvent = (type == "offer") ? "answer-candidate" : "offer-candidate"
+                let candidateEvent = (type == .offer) ? "answer-candidate" : "offer-candidate"
                 send(event: candidateEvent, data: [
                     "candidate": candidate.sdp,
                     "sdpMid": candidate.sdpMid ?? "",
@@ -119,13 +135,15 @@ public class SignalClient {
             }
         )
 
+        peerClient?.onConnectionStateChange = onConnectionStateChange
+
         if peerClient?.peerConnection != nil {
             Logger.info("SignalClient: Peer connection created successfully.")
         } else {
             Logger.error("SignalClient: Failed to create peer connection!")
         }
 
-        if type == "answer" {
+        if type == .answer {
             // Initiator logic (creates and sends offer)
             Logger.info("Answer (initiator): sending link request")
             send(event: "link", data: ["requestId": requestId])
@@ -135,11 +153,23 @@ public class SignalClient {
                 return nil
             }
 
-            let dataChannel = peerClient.createDataChannel(
-                label: "liquid",
-                onMessage: onMessage,
-                onStateChange: onStateChange
-            )
+            // Open every requested named data channel (defaulting to a single
+            // `liquid` channel), mirroring `SignalClient.peer()`'s
+            // `options.dataChannels` map in the JavaScript client. The `liquid`
+            // channel (or the first one created) is returned as the primary.
+            let channels = dataChannels.isEmpty ? DataChannelConfig.defaultChannels : dataChannels
+            var primaryChannel: RTCDataChannel?
+            for (label, config) in channels {
+                let channel = peerClient.createDataChannel(
+                    label: label,
+                    config: config,
+                    onMessage: { message in onMessage(label, message) },
+                    onStateChange: { state in onStateChange(label, state) }
+                )
+                if label == "liquid" || primaryChannel == nil {
+                    primaryChannel = channel
+                }
+            }
 
             peerClient.createOffer { offer in
                 guard let offer else {
@@ -156,8 +186,8 @@ public class SignalClient {
                     }
                 }
             }
-            return dataChannel
-        } else if type == "offer" {
+            return primaryChannel
+        } else if type == .offer {
             // Responder logic (waits for offer, then sends answer)
             Logger.info("Offer (responder): Waiting for remote offer")
             send(event: "link", data: ["requestId": requestId])
@@ -219,10 +249,72 @@ public class SignalClient {
         handleDisconnect()
     }
 
+    /// Abort an in-flight negotiation: tear the peer connection down and
+    /// disconnect the socket so the caller unblocks promptly. Mirrors
+    /// `SignalClient.cancel()` in the Android SDK.
+    func cancel() {
+        peerClient?.close()
+        peerClient = nil
+        socket.disconnect()
+    }
+
     private func handleDisconnect() {
         Logger.debug("Handling Socket.IO disconnection...")
         peerClient?.close()
         peerClient = nil
+    }
+
+    // MARK: - Link Error Handling
+
+    /// Listen for a refused `link` so callers can fast-fail with a typed
+    /// ``LinkError`` instead of waiting out a negotiation timeout. Mirrors the
+    /// JavaScript client, which races the `link` ack against a `requestId`-scoped
+    /// `exception` carrying `event: "link-error"`.
+    private func installLinkErrorListeners(requestId: String) {
+        socket.off("link-error")
+        socket.on("link-error") { [weak self] data, _ in
+            guard let self, let eventData = data.first as? [String: Any] else { return }
+            Logger.error("SignalClient: Received link-error: \(eventData)")
+            handleLinkError(eventData, expectedRequestId: requestId)
+        }
+
+        socket.off("exception")
+        socket.on("exception") { [weak self] data, _ in
+            guard let self, let eventData = data.first as? [String: Any] else { return }
+            // The server delivers a refusal as a generic `exception` carrying
+            // `event: "link-error"`; filter the same shape the JS client does.
+            guard (eventData["event"] as? String) == "link-error" else { return }
+            Logger.error("SignalClient: Received link-error via exception: \(eventData)")
+            handleLinkError(eventData, expectedRequestId: requestId)
+        }
+    }
+
+    private func handleLinkError(_ data: [String: Any], expectedRequestId: String) {
+        let rawReason = data["reason"] as? String
+        let receivedRequestId = data["requestId"] as? String
+        // Only surface refusals scoped to this negotiation's requestId (or those
+        // that omit it), matching the JS client's requestId-scoped filtering.
+        if let receivedRequestId, receivedRequestId != expectedRequestId { return }
+        let message = data["message"] as? String
+        let error = LinkError(
+            reason: rawReason.flatMap { LinkErrorReason(rawValue: $0) },
+            rawReason: rawReason,
+            requestId: receivedRequestId ?? expectedRequestId,
+            message: message
+        )
+        onLinkError?(error)
+    }
+
+    // MARK: - Send Data Channel Messages
+
+    /// Send a string over the primary (`liquid`) data channel.
+    func sendData(_ message: String) {
+        peerClient?.send(message)
+    }
+
+    /// Send a string over a specific named data channel.
+    func sendData(_ message: String, to label: String) {
+        peerClient?.send(message, to: label)
     }
 
     // MARK: - Set Up Socket.IO Listeners
@@ -239,7 +331,7 @@ public class SignalClient {
             self.handleDisconnect()
         }
 
-        if service?.currentPeerType == "offer" {
+        if service?.currentPeerType == .offer {
             socket.on("offer-description") { [weak self] data, _ in
                 guard let self, let eventData = data.first as? [String: Any] else { return }
                 Logger.debug("Received SDP offer: \(eventData)")
@@ -276,6 +368,12 @@ public class SignalClient {
             guard let self, let eventData = data.first as? [String: Any] else { return }
             Logger.debug("Received answer ICE candidate: \(eventData)")
             handleIceCandidate(eventData)
+        }
+
+        socket.on("presence") { [weak self] data, _ in
+            guard let self, let eventData = data.first as? [String: Any] else { return }
+            Logger.debug("Received presence: \(eventData)")
+            onPresence?(eventData)
         }
 
         socket.on("link-response") { data, _ in
